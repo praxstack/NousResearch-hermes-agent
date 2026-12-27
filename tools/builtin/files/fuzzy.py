@@ -493,12 +493,20 @@ def _run_strategy_chain(content: str, old_string: str, new_string: str, replace_
                 return content, 0, None, drift_err
 
         effective_new = _maybe_unescape_new_string(new_string, content, matches, old_string)
-        new_content = _apply_replacements(
-            content, matches, effective_new,
-            old_string=old_string if strategy_name != "exact" else None,
-            unicode_plan=(_unicode_edit_plan(old_string, effective_new)
-                          if strategy_name == "unicode_normalized" else None),
-            keep_line_endings=keep_line_endings)
+        # Literal, single-line edits have no per-match indentation or
+        # newline work. A trailing CR could own half of a CRLF, and explicit
+        # line pairings still need the row-aware splice below.
+        if (strategy_name == "exact" and len(matches) > 1
+                and "\n" not in old_string and not old_string.endswith("\r")
+                and "\n" not in effective_new and not isinstance(keep_line_endings, list)):
+            new_content = content.replace(old_string, effective_new)
+        else:
+            new_content = _apply_replacements(
+                content, matches, effective_new,
+                old_string=old_string if strategy_name != "exact" else None,
+                unicode_plan=(_unicode_edit_plan(old_string, effective_new)
+                              if strategy_name == "unicode_normalized" else None),
+                keep_line_endings=keep_line_endings)
         _note_edit_match(strategy_name)
         return new_content, len(matches), strategy_name, None
     return None
