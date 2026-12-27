@@ -1004,10 +1004,11 @@ def _compute_lpt_slices(
     if slice_count < 2:
         return [files]
 
-    file_durs: list[tuple[Path, float]] = []
-    for f in files:
-        dur = _estimated_duration(f, durations, repo_root)
-        file_durs.append((f, dur))
+    return _pack_lpt([(f, _estimated_duration(f, durations, repo_root)) for f in files], slice_count)
+
+
+def _pack_lpt(file_durs: list[tuple[Path, float]], slice_count: int) -> list[list[Path]]:
+    """Assign an already scored list, preserving the given order for ties."""
 
     # Sort longest first (LPT).
     file_durs.sort(key=lambda x: x[1], reverse=True)
@@ -1141,17 +1142,28 @@ def _slice_files(
 
     weights = _load_slice_weights(repo_root)
     root = repo_root.resolve()
-    by_file = _slice_durations([f.resolve() for f in files], weights, root)
-    bucket_files = _compute_lpt_slices(sorted(files), slice_count, by_file, repo_root)
+    # Resolve once per plan. Each CI job sees the whole suite, including the
+    # other slices. Keep the original paths for sort order and for pytest.
+    resolved: list[PurePath] = [f.resolve() for f in files]
+    by_file = _slice_durations(resolved, weights, root)
+    # As in _format_file, paths outside the repo use the caller's spelling.
+    # String keys keep different spellings distinct on Windows.
+    names = {
+        str(f): str(p.relative_to(root) if p.is_relative_to(root) else f)
+        for f, p in zip(files, resolved)
+    }
+
+    def estimate(f: Path, table: dict[str, float]) -> float:
+        return float(table.get(names[str(f)], _DEFAULT_FILE_DURATION))
+
+    bucket_files = _pack_lpt([(f, estimate(f, by_file)) for f in sorted(files)], slice_count)
     if stale := sum(not (repo_root / name).is_file() for name in weights):
         print(f"note: {stale} slice weights name files that no longer exist; "
               "regenerate them (--write-slice-weights)", flush=True)
 
     target = bucket_files[slice_index - 1]
-    target_dur = sum(_estimated_duration(f, durations, repo_root) for f in target)
-    total_dur = sum(
-        _estimated_duration(f, durations, repo_root) for bucket in bucket_files for f in bucket
-    )
+    target_dur = sum(estimate(f, durations) for f in target)
+    total_dur = sum(estimate(f, durations) for bucket in bucket_files for f in bucket)
     print(
         f"Slice {slice_index}/{slice_count}: {len(target)} files "
         f"(~{target_dur:.0f}s estimated of {total_dur:.0f}s total)",
