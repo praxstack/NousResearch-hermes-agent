@@ -82,95 +82,65 @@ def _strip_boundary(lines: list[str]) -> list[str]:
     return lines
 
 
-def _build_orig_to_norm_map(original: str) -> list[int]:
-    """Map each original index to its index in ``_unicode_normalize(original)``
-    (replacements can expand one char into several). Length ``len(original)+1``;
-    the last entry is a sentinel one past the final character."""
-    result: list[int] = []
-    norm_pos = 0
-    for char in original:
-        result.append(norm_pos)
-        repl = UNICODE_MAP.get(char)
-        norm_pos += len(repl) if repl is not None else 1
-    result.append(norm_pos)
-    return result
+def _advance_unicode(original: str, cursor: tuple[int, int], target: int) -> tuple[int, int]:
+    """First (original, normalized) boundary at or beyond target, moving forward."""
+    orig, norm = cursor
+    while norm < target:
+        char = original[orig]
+        norm += len(UNICODE_MAP.get(char, char))
+        orig += 1
+    return orig, norm
 
 
-def _invert_norm_map(orig_to_norm: list[int]) -> dict[int, int]:
-    """norm_pos -> first original position mapping to it."""
-    inverted: dict[int, int] = {}
-    for orig_pos, norm_pos in enumerate(orig_to_norm[:-1]):
-        inverted.setdefault(norm_pos, orig_pos)
-    return inverted
+def _map_positions_norm_to_orig(original: str, norm_matches: list[Span]) -> list[Span]:
+    """Map ordered Unicode matches without indexing every character in the file."""
+    if not any(ch in original for ch, repl in UNICODE_MAP.items() if len(repl) != 1):
+        return [span for span in norm_matches if span[0] < len(original)]
 
-
-def _norm_end_to_orig(orig_to_norm: list[int], orig_start: int, norm_end: int) -> int:
-    """Walk from ``orig_start`` until the mapped position reaches ``norm_end``."""
-    orig_len = len(orig_to_norm) - 1
-    orig_end = orig_start
-    while orig_end < orig_len and orig_to_norm[orig_end] < norm_end:
-        orig_end += 1
-    return orig_end
-
-
-def _map_positions_norm_to_orig(orig_to_norm: list[int], norm_matches: list[Span]) -> list[Span]:
-    """Convert spans in the normalised string to original-string spans."""
-    norm_to_orig_start = _invert_norm_map(orig_to_norm)
+    start = end = (0, 0)
+    previous_end = 0
     results: list[Span] = []
     for norm_start, norm_end in norm_matches:
-        if norm_start in norm_to_orig_start:
-            orig_start = norm_to_orig_start[norm_start]
-            results.append((orig_start, _norm_end_to_orig(orig_to_norm, orig_start, norm_end)))
+        # Reuse the end cursor unless trimmed windows overlap. Both cursors
+        # must advance even for discarded hits, or each can rescan a prefix.
+        if norm_start >= previous_end:
+            start = end
+        if norm_start > start[1]:
+            start = _advance_unicode(original, start, norm_start)
+            if start[1] > end[1]:
+                end = start
+        if start[1] != norm_start or start[0] == len(original):
+            continue  # No original character starts inside an expansion or at EOF.
+        end = _advance_unicode(original, end, norm_end)
+        previous_end = norm_end
+        results.append((start[0], end[0]))
     return results
 
 
 def _map_normalized_positions(original: str, normalized: str,
                               normalized_matches: list[Span]) -> list[Span]:
-    """Best-effort span mapping for ``[ \\t]+`` -> ``' '`` whitespace collapsing."""
-    orig_to_norm = []  # orig_to_norm[i] = position in normalized
-    orig_idx = norm_idx = 0
-    while orig_idx < len(original) and norm_idx < len(normalized):
-        if original[orig_idx] == normalized[norm_idx]:
-            orig_to_norm.append(norm_idx)
-            orig_idx += 1
-            norm_idx += 1
-        elif original[orig_idx] in ' \t' and normalized[norm_idx] == ' ':
-            # Collapsed run: advance norm_idx only once the run is consumed.
-            orig_to_norm.append(norm_idx)
-            orig_idx += 1
-            if orig_idx < len(original) and original[orig_idx] not in ' \t':
-                norm_idx += 1
-        else:
-            # Extra whitespace in original, or a mismatch normalization should
-            # never produce — either way, pin to the current norm_idx.
-            orig_to_norm.append(norm_idx)
-            orig_idx += 1
-    orig_to_norm.extend([len(normalized)] * (len(original) - orig_idx))
+    """Map non-overlapping normalized matches, visiting only multi-character runs."""
+    runs = re.finditer(r'[ \t]{2,}', original)
+    run = next(runs, None)
+    removed = 0
 
-    norm_to_orig_start = {}
-    norm_to_orig_end = {}
-    for orig_pos, norm_pos in enumerate(orig_to_norm):
-        norm_to_orig_start.setdefault(norm_pos, orig_pos)
-        norm_to_orig_end[norm_pos] = orig_pos
+    def to_original(pos: int, *, end: bool) -> int:
+        nonlocal run, removed
+        while run is not None and run.start() < pos + removed:
+            if run.start() + 1 == pos + removed:
+                # An internal space-ending match takes the whole run. At EOF
+                # or for the next start, the first literal space advances the
+                # boundary (all tabs advance together). Keep the run for ties.
+                if end and pos < len(normalized):
+                    return run.end()
+                space = original.find(' ', run.start(), run.end())
+                return run.end() if space == -1 else space + 1
+            removed += run.end() - run.start() - 1
+            run = next(runs, None)
+        return pos + removed
 
-    original_matches = []
-    for norm_start, norm_end in normalized_matches:
-        if norm_start in norm_to_orig_start:
-            orig_start = norm_to_orig_start[norm_start]
-        else:
-            orig_start = min(i for i, n in enumerate(orig_to_norm) if n >= norm_start)
-        if norm_end - 1 in norm_to_orig_end:
-            orig_end = norm_to_orig_end[norm_end - 1] + 1
-        else:
-            orig_end = orig_start + (norm_end - norm_start)
-        # Absorb trailing collapsed whitespace only when the normalized match
-        # itself ended in a space; otherwise the first whitespace after the
-        # match is a word boundary that must survive.
-        if norm_end < len(normalized) and normalized[norm_end - 1] == ' ':
-            while orig_end < len(original) and original[orig_end] in ' \t':
-                orig_end += 1
-        original_matches.append((orig_start, min(orig_end, len(original))))
-    return original_matches
+    return [(to_original(start, end=False), to_original(end, end=True))
+            for start, end in normalized_matches]
 
 
 # ── Strategies ───────────────────────────────────────────────────────────
@@ -261,7 +231,7 @@ def _strategy_unicode_normalized(content: str, pattern: str) -> list[Span]:
                     or _strategy_line_trimmed(norm_content, norm_pattern))
     if not norm_matches:
         return []
-    return _map_positions_norm_to_orig(_build_orig_to_norm_map(content), norm_matches)
+    return _map_positions_norm_to_orig(content, norm_matches)
 
 
 def _strategy_block_anchor(content: str, pattern: str) -> list[Span]:
@@ -789,15 +759,17 @@ def _preserve_unicode_in_replacement(file_region: str, new_string: str,
     if norm_old != _unicode_normalize(file_region):
         return new_string  # strategy shouldn't have fired; fall back
 
-    file_orig_to_norm = _build_orig_to_norm_map(file_region)
+    cursor = (0, 0)
 
     result_parts: list[str] = []
     for tag, i1, i2, j1, j2 in opcodes:
         if tag == "equal":
-            # The original char owning norm index i1, even one inside a multi-char expansion (em-dash -> '--').
-            orig_start = bisect.bisect_right(file_orig_to_norm, i1) - 1
-            orig_end = _norm_end_to_orig(file_orig_to_norm, orig_start, i2)
-            result_parts.append(file_region[orig_start:orig_end])
+            # The boundary just past i1 identifies its owning character even
+            # when an edit splits a multi-character expansion (em-dash -> '--').
+            cursor = _advance_unicode(file_region, cursor, i1 + 1)
+            orig_start = cursor[0] - 1
+            cursor = _advance_unicode(file_region, cursor, i2)
+            result_parts.append(file_region[orig_start:cursor[0]])
         elif tag != "delete":
             result_parts.append(new_string[j1:j2])
     return "".join(result_parts)
