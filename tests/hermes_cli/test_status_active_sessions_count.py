@@ -42,6 +42,45 @@ def test_repeated_polls_count_once_within_the_ttl(status_with_store):
     assert len(opens) == 1
 
 
+def test_count_includes_a_live_branch_without_fetching_text(status_with_store, monkeypatch):
+    from hermes_cli import web_server_sessions
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession, SessionLineageKind
+
+    status, _ = status_with_store
+    writer = web_server_sessions._open_session_db_for_profile(None, read_only=False)
+    try:
+        writer.sessions.create(NewSession(
+            "branch", "cli", parent_session_id="s-live", lineage_kind=SessionLineageKind.BRANCH,
+        ))
+        writer.messages.append("branch", NewMessage.from_live({"role": "user", "content": "branch text"}))
+        writer.sessions.end("s-live", "done")
+    finally:
+        writer.close()
+
+    # Observe the rows the real reader returns, not the query used to build them.
+    real_open = web_server_sessions._open_session_db_for_profile
+    previews = {}
+
+    def observed_open(profile, *, read_only):
+        store = real_open(profile, read_only=read_only)
+        repo = type(store.sessions)
+        listing = repo.list_sessions
+
+        def observed_listing(self, *args, **kwargs):
+            rows = listing(self, *args, **kwargs)
+            for row in rows:
+                previews[row.session.session_id] = (row.preview, row.first_branch_message)
+            return rows
+
+        monkeypatch.setattr(repo, "list_sessions", observed_listing)
+        return store
+
+    monkeypatch.setattr(web_server_sessions, "_open_session_db_for_profile", observed_open)
+    assert status._count_status_active_sessions() == 1
+    assert previews["branch"] == ("", None)
+
+
 def test_a_poll_that_saw_no_count_reuses_one_that_finished_before_it_took_the_lock(
         status_with_store, monkeypatch):
     status, opens = status_with_store
