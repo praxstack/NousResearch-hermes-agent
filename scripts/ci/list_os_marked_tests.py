@@ -172,10 +172,11 @@ def module_marked_integration(text: str) -> bool:
         tree = ast.parse(text)
     except SyntaxError:
         return False
-    if sum(_references_pytestmark(n) for n in ast.walk(tree)) != 1:
-        return False
+    # Only possible exclusions need a full walk for aliases and rebindings.
     values = [v for node in tree.body if (v := _sole_assignment_value(node)) is not None]
-    return len(values) == 1 and _marks_integration(values[0])
+    if len(values) != 1 or not _marks_integration(values[0]):
+        return False
+    return sum(_references_pytestmark(n) for n in ast.walk(tree)) == 1
 
 
 def find_marked_files(
