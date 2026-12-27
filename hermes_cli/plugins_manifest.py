@@ -11,6 +11,7 @@ import logging
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, Union
 
@@ -639,6 +640,11 @@ def declared_version(text: str) -> str:
     return version.strip() if isinstance(version, str) else ""
 
 
+# The second, text-preserving YAML pass is expensive. Reuse only its immutable
+# answer for small bundled documents, never a mutable manifest or user config.
+_bundled_version = lru_cache(maxsize=128)(declared_version)
+
+
 def package_manifest_version(package_dir: Path) -> str:
     """:func:`declared_version` of the package's first manifest (:data:`MANIFEST_FILES` order); ``""``
     when it has none or it does not parse (the inventory warns about a broken one)."""
@@ -679,8 +685,9 @@ def parse_manifest_file(
         legacy_key = data.get("legacy_config_key")
         for own_name in (str(name), key):  # a category plugin's id comes from its folder, not its name
             legacy_config_key(legacy_key, own_name)
+        read_version = _bundled_version if source == "bundled" and len(text) <= 8192 else declared_version
         return PluginManifest(
-            name=name, version=declared_version(text),
+            name=name, version=read_version(text),
             description=data.get("description", ""), author=_display_author(data.get("author", "")),
             requires_env=_env_name_list(data.get("requires_env")),
             optional_env=_env_name_list(data.get("optional_env")),
