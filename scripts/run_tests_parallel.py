@@ -885,6 +885,8 @@ def _print_progress(
             parts.append(f"{xp}xp")
         if file_summary.get("crashed"):
             parts.append("CRASHED")
+        if file_summary.get("batch_size"):
+            parts.insert(0, "batch totals:" if p or f or s or e or xf or xp else "no per-file report")
         test_str = " ".join(parts) + ", " if parts else ""
     else:
         n_tests = test_counts.get(file, 0)
@@ -1243,7 +1245,7 @@ def _pytest_flag_error(tokens: list[str]) -> Optional[str]:
 
 
 def _report_skips(
-    skipped_files: list[tuple[Path, int]], repo_root: Path,
+    skipped_files: list[tuple[Path | None, int]], repo_root: Path,
 ) -> bool:
     """--fail-on-skip: a skip is a failure of the lane, not of a test.
 
@@ -1256,7 +1258,8 @@ def _report_skips(
     print()
     print(f"=== ✗ {total} test{'s' if total != 1 else ''} SKIPPED under --fail-on-skip. This is NOT a pass. ===")
     for file, n in sorted(skipped_files, key=lambda item: str(item[0])):
-        print(f"  {_format_file(file, repo_root)}  ({n} skipped)")
+        label = _format_file(file, repo_root) if file is not None else "pooled batch (no per-file report)"
+        print(f"  {label}  ({n} skipped)")
     return True
 
 
@@ -1290,6 +1293,8 @@ def _failure_cause(summary: dict[str, int]) -> str:
         return "crashed"
     if summary.get("collect_error"):
         return "collect"
+    if summary.get("batch_size"):
+        return "batch"
     if summary.get("failed", 0):
         return "failed"
     if summary.get("errors", 0):
@@ -1310,6 +1315,10 @@ _FAILURE_BUCKETS: dict[str, tuple[str, Callable[[str, dict[str, int]], str]]] = 
     "collect": (
         "that FAILED AT IMPORT/COLLECTION (0 tests ran)",
         lambda out, _s: _collection_error_reason(out),
+    ),
+    "batch": (
+        "in failed pooled batches without per-file reports",
+        lambda _o, s: f"(part of a {s['batch_size']}-file batch)",
     ),
     "failed": (
         "with test failures",
@@ -1757,7 +1766,7 @@ def main() -> int:
     tests_passed = 0
     tests_failed = 0
     tests_skipped = 0
-    skipped_files: list[tuple[Path, int]] = []
+    skipped_files: list[tuple[Path | None, int]] = []
     # pytest setup/teardown ERRORs ("41 passed, 7 errors"). Not failures, but
     # they make pytest exit non-zero, so the Summary line must name them or it
     # reads "0 failed" under an exit code of 1.
@@ -1787,7 +1796,7 @@ def main() -> int:
             tests_failed += summary.get("failed", 0)
             tests_skipped += summary.get("skipped", 0)
             if summary.get("skipped", 0):
-                skipped_files.append((fpath, summary["skipped"]))
+                skipped_files.append((None if summary.get("batch_size") else fpath, summary["skipped"]))
             tests_errored += summary.get("errors", 0)
             files_crashed += summary.get("crashed", 0)
             tests_collected += sum(

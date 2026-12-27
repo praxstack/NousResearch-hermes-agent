@@ -364,9 +364,9 @@ def _split_batch_outcomes(
             return [], list(batch)
         return passed_rows, failed_files
 
-    parsed = runner_mod._parse_pytest_summary(output)
-    per_file_wall = wall / max(1, len(batch))
     if rc == 0:
+        parsed = runner_mod._parse_pytest_summary(output)
+        per_file_wall = wall / max(1, len(batch))
         for idx, fpath in enumerate(batch):
             passed_rows.append(FileOutcome(fpath, 0, "", parsed if idx == 0 else {}, per_file_wall))
         return passed_rows, []
@@ -390,6 +390,17 @@ def _handle_failed_batch_files(
     killed = _is_killed_or_timed_out(batch_rc)
     if killed or args.file_retries <= 0 or strict_pooled:
         results: list[FileOutcome] = []
+        if not batch_report and len(failed_files) > 1:
+            # One pytest summary for the entire batch. Keep every file red,
+            # but pass counts to the collector just once, as on a clean exit.
+            totals = runner_mod._parse_pytest_summary(batch_output)
+            for idx, fpath in enumerate(failed_files):
+                summary = dict(totals) if idx == 0 else {}
+                summary["batch_size"] = len(failed_files)
+                if killed:
+                    summary["crashed"] = 1
+                results.append(FileOutcome(fpath, batch_rc or 1, batch_output, summary, batch_wall))
+            return results
         for fpath in failed_files:
             rel = _rel_posix(fpath, repo_root)
             ent = batch_report.get(rel, {})
