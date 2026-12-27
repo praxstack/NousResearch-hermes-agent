@@ -1217,10 +1217,11 @@ class ShellFileOperations(FileOperations):
                         lineno = total_lines + 1
                         offset, end_line = lineno, lineno + limit - 1
                         continue
-                    pos, n = 0, len(chunk)
-                    if cnt := skip_dense_prefix(chunk, offset - lineno):
-                        total_lines += cnt
-                        lineno += cnt
+                    n = len(chunk)
+                    pos, skipped = skip_dense_prefix(chunk, offset - lineno)
+                    total_lines += skipped
+                    lineno += skipped
+                    if pos == n:
                         have_partial = not chunk.endswith(b"\n")
                         continue
                     while pos < n:

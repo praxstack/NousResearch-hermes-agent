@@ -566,12 +566,27 @@ def directory_listing(path: str, *, structured: bool, max_chars: int | None = No
     return result
 
 
-def skip_dense_prefix(chunk: bytes, remaining: int) -> int:
-    """Return the line count only when this entire chunk precedes the requested page."""
-    if remaining <= 0 or chunk.count(b"\n", 0, 4096) < 8:
-        return 0
+def skip_dense_prefix(chunk: bytes, remaining: int) -> tuple[int, int]:
+    """Return bytes and newlines skippable before the page, never bytes of the page."""
+    if remaining <= 128 or chunk.count(b"\n", 0, 4096) < 8:
+        return 0, 0
     count = chunk.count(b"\n")
-    return count if count < remaining else 0
+    if count < remaining:
+        return len(chunk), count
+
+    # The page starts in this chunk. Bisect down to a small window, leaving
+    # the last delimiter for the ordinary reader. This way even a cut inside
+    # a multibyte character is always on a line that will be discarded.
+    lo, hi, skipped = 0, len(chunk), 0
+    while hi - lo > 4096 and remaining - skipped > 128:
+        mid = (lo + hi) // 2
+        left = chunk.count(b"\n", lo, mid)
+        if skipped + left < remaining:
+            lo = mid
+            skipped += left
+        else:
+            hi = mid
+    return lo, skipped
 
 
 def page_chunks(fh, size: int, tail: int | None, sample: bytes):
