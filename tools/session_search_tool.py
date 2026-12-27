@@ -15,7 +15,7 @@ import json
 import logging
 import re
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from itertools import islice, zip_longest
 from pathlib import Path
 from datetime import datetime, timezone, UTC
@@ -140,7 +140,7 @@ def _is_compaction_summary(content: str) -> bool:
     return bool(content) and content.lstrip().startswith(_COMPACTION_PREFIXES)
 
 
-def _resolve_to_parent(persistence, session_id: str) -> tuple[str, bool]:
+def _resolve_to_parent(persistence, session_id: str, *, roots: dict[str, str] | None = None) -> tuple[str, bool]:
     """Walk parent_session_id to the root -> ``(root_id, has_compression_hop)``; the flag
     separates a compression-split lineage (parent summarised away) from a delegation
     lineage (child still visible to the parent)."""
@@ -150,7 +150,11 @@ def _resolve_to_parent(persistence, session_id: str) -> tuple[str, bool]:
         visited.add(cur)
         s = _get_session_meta(persistence, cur)
         has_compression = has_compression or (s is not None and s.end_reason == "compression")
-        if s is None or not s.parent_session_id:
+        if s is None:
+            break
+        if not s.parent_session_id:
+            if roots is not None:  # Only complete walks: no transient failures, missing rows or cycles.
+                roots[session_id] = cur  # At most one entry per hit, even with very long chains.
             break
         cur = s.parent_session_id
     return cur, has_compression
@@ -158,6 +162,29 @@ def _resolve_to_parent(persistence, session_id: str) -> tuple[str, bool]:
 
 def _resolve_lineage(persistence, session_id: str) -> str:
     return _resolve_to_parent(persistence, session_id)[0]
+
+
+@contextmanager
+def _scan_lineages(persistence, enabled: bool):
+    """Reuse root IDs only while filtering hits from one search, never across reads or retries.
+
+    Acquire the pin *after* FTS admission and release it before hydration. Without a free
+    reader, or if a read ends the transaction, keep the original independent lookups.
+    """
+    if not enabled:
+        yield _resolve_lineage
+        return
+    with persistence.messages.read_snapshot(pinned_only=True) as consistent:
+        roots: dict[str, str] = {}
+
+        def resolve(store, sid: str) -> str:
+            if store is not persistence or not consistent.pinned or not consistent():
+                return _resolve_lineage(store, sid)
+            if sid in roots:
+                return roots[sid]
+            return _resolve_to_parent(store, sid, roots=roots)[0]
+
+        yield resolve
 
 
 def _parse_iso_bound(value: Optional[str]) -> Optional[int]:
@@ -234,9 +261,9 @@ def _excluded_lineage_roots(persistence, exclude_session_ids: list[str]) -> set[
     return roots
 
 
-def _same_lineage(persistence, a: str, b: str) -> bool:
-    a_root = _resolve_lineage(persistence, a)
-    return bool(a_root and a_root == _resolve_lineage(persistence, b))
+def _same_lineage(persistence, a: str, b: str, resolve=_resolve_lineage) -> bool:
+    a_root = resolve(persistence, a)
+    return bool(a_root and a_root == resolve(persistence, b))
 
 
 def _session_left_live_context(persistence, session_id: str) -> bool:
@@ -703,47 +730,48 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
     hidden_rows, hidden_sessions = 0, {}
     # Dedupe by lineage (lineage_root -> first surviving FTS row) up to `limit`. The raw
     # owning session_id stays on the row — only it pairs validly with the FTS match id.
-    for r in raw_results:
-        if len(seen_sessions) >= limit:
-            break
-        raw_sid, resolved_sid = r.session_id, _resolve_lineage(persistence, r.session_id)
-        if raw_sid in excluded_roots or resolved_sid in excluded_roots:
-            continue
-        # Skip the current session lineage — UNLESS the hit's transcript has left live context. Three
-        # sub-cases: Legacy compression rotation: the FTS hit lives in a session that itself ended with
-        # end_reason='compression'. That session's content has been replaced by a summary in the
-        # continuation child, so it must stay discoverable. /new-reset (and idle/daily/CLI new_session): the
-        # predecessor was ended without carrying any transcript into the child. Same lineage root, but the
-        # prior conversation is NOT in the active context — hiding it made gateway recall go blind after
-        # every /new (#85756). A live delegation child has end_reason=None, so it stays excluded. In-place
-        # compaction: the FTS hit lives on the SAME session_id as the current session, but the matched
-        # message row is an archived (active=0, compacted=1) row. The live-context load filters active=1, so
-        # that content is no longer in context — let it through.
-        in_own_lineage = bool(current_lineage_root) and resolved_sid == current_lineage_root
-        # Direct session identity still matters if either parent lookup failed.
-        is_compacted_hit = (in_own_lineage or raw_sid == current_session_id) and _is_compacted_message(
-            persistence, r.message_id)
-        if in_own_lineage and not (
-                _session_left_live_context(persistence, raw_sid) or is_compacted_hit):
-            # An unended same-lineage row (e.g. a gateway predecessor whose end-write was
-            # lost across a restart) is dropped here with no signal, so the agent
-            # concludes the conversation never existed (#103184). Disclose it; the
-            # current session's own live rows are not counted — they are already in
-            # context (the same-session skip below) and hiding them is expected.
-            # A predecessor row that only *searched* holds no evidence (same rule as below).
-            if raw_sid != current_session_id and not _is_search_echo(persistence, r):
-                hidden_rows += 1
-                if raw_sid not in hidden_sessions:
-                    meta = _get_session_meta(persistence, raw_sid)
-                    hidden_sessions[raw_sid] = {"session_id": raw_sid,
-                                                "end_reason": meta.end_reason if meta else None,
-                                                "last_activity": _format_timestamp(meta.last_activity_at if meta else None)}
-            continue
-        if current_session_id and raw_sid == current_session_id and not is_compacted_hit:
-            continue
-        if resolved_sid not in seen_sessions and _is_search_echo(persistence, r):
-            continue
-        seen_sessions.setdefault(resolved_sid, r)
+    with _scan_lineages(persistence, len(raw_results) > 1) as resolve:
+        for r in raw_results:
+            if len(seen_sessions) >= limit:
+                break
+            raw_sid, resolved_sid = r.session_id, resolve(persistence, r.session_id)
+            if raw_sid in excluded_roots or resolved_sid in excluded_roots:
+                continue
+            # Skip the current session lineage — UNLESS the hit's transcript has left live context. Three
+            # sub-cases: Legacy compression rotation: the FTS hit lives in a session that itself ended with
+            # end_reason='compression'. That session's content has been replaced by a summary in the
+            # continuation child, so it must stay discoverable. /new-reset (and idle/daily/CLI new_session): the
+            # predecessor was ended without carrying any transcript into the child. Same lineage root, but the
+            # prior conversation is NOT in the active context — hiding it made gateway recall go blind after
+            # every /new (#85756). A live delegation child has end_reason=None, so it stays excluded. In-place
+            # compaction: the FTS hit lives on the SAME session_id as the current session, but the matched
+            # message row is an archived (active=0, compacted=1) row. The live-context load filters active=1, so
+            # that content is no longer in context — let it through.
+            in_own_lineage = bool(current_lineage_root) and resolved_sid == current_lineage_root
+            # Direct session identity still matters if either parent lookup failed.
+            is_compacted_hit = (in_own_lineage or raw_sid == current_session_id) and _is_compacted_message(
+                persistence, r.message_id)
+            if in_own_lineage and not (
+                    _session_left_live_context(persistence, raw_sid) or is_compacted_hit):
+                # An unended same-lineage row (e.g. a gateway predecessor whose end-write was
+                # lost across a restart) is dropped here with no signal, so the agent
+                # concludes the conversation never existed (#103184). Disclose it; the
+                # current session's own live rows are not counted — they are already in
+                # context (the same-session skip below) and hiding them is expected.
+                # A predecessor row that only *searched* holds no evidence (same rule as below).
+                if raw_sid != current_session_id and not _is_search_echo(persistence, r):
+                    hidden_rows += 1
+                    if raw_sid not in hidden_sessions:
+                        meta = _get_session_meta(persistence, raw_sid)
+                        hidden_sessions[raw_sid] = {"session_id": raw_sid,
+                                                    "end_reason": meta.end_reason if meta else None,
+                                                    "last_activity": _format_timestamp(meta.last_activity_at if meta else None)}
+                continue
+            if current_session_id and raw_sid == current_session_id and not is_compacted_hit:
+                continue
+            if resolved_sid not in seen_sessions and _is_search_echo(persistence, r):
+                continue
+            seen_sessions.setdefault(resolved_sid, r)
     # Retry a hit hidden by the asking session, or a plain question that failed before
     # any-term fallback. Never retry a hidden-lineage disclosure or an explicit operator.
     if not seen_sessions and not hidden_rows and relaxed_from is None and not title_result:
@@ -823,14 +851,15 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
     if sort in ("newest", "oldest"):  # the added originals join the date order before `limit` applies
         raw_results = sorted(raw_results, key=lambda hit: (hit.timestamp or 0.0, hit.message_id), reverse=sort == "newest")
     hits, live_skipped = list(own), 0
-    for r in raw_results:
-        if len(hits) >= limit:
-            break
-        if current_session_id and _anchor_in_live_context(
-                persistence, _get_message_storage_state(persistence, r.message_id), r.session_id, current_session_id):
-            live_skipped += 1
-            continue
-        hits.append(r)
+    with _scan_lineages(persistence, bool(current_session_id) and len(raw_results) > 1) as resolve:
+        for r in raw_results:
+            if len(hits) >= limit:
+                break
+            if current_session_id and _anchor_in_live_context(
+                    persistence, _get_message_storage_state(persistence, r.message_id), r.session_id, current_session_id, resolve):
+                live_skipped += 1
+                continue
+            hits.append(r)
     results = [entry for i, r in enumerate(hits) if (entry := _hydrate_hit(
         persistence, scope[0], r, "full" if detail == "full" or i == 0 else "compact")) is not None]
     for entry in results:
@@ -997,12 +1026,13 @@ def _clamp_int(value, default: int, lo: int, hi: int) -> int:
     return max(lo, min(value, hi))
 
 
-def _anchor_in_live_context(persistence, anchor_state, anchor_sid: str, current_session_id: str) -> bool:
+def _anchor_in_live_context(persistence, anchor_state, anchor_sid: str, current_session_id: str,
+                            resolve=_resolve_lineage) -> bool:
     """True when the scroll anchor is still in the caller's active context (reject).
     Same-lineage history that LEFT live context (compacted rows, compression-ended
     parents, /new-reset predecessors) passes, so scroll never rejects a discovery result.
     Rewind/undo rows (active=0, compacted!=1) never count as out-of-context history."""
-    if not _same_lineage(persistence, anchor_sid, current_session_id) or _is_compacted_state(anchor_state):
+    if not _same_lineage(persistence, anchor_sid, current_session_id, resolve) or _is_compacted_state(anchor_state):
         return False
     return (anchor_state is not None and anchor_state.visibility is not RowVisibility.ACTIVE) or not _session_left_live_context(persistence, anchor_sid)
 
