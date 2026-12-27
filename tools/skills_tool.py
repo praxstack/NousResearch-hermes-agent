@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -923,6 +924,48 @@ def _owning_search_dir(skill_md: Path, all_dirs) -> Optional[Path]:
     return max(owners, key=lambda d: len(d.parts), default=None)
 
 
+# The catalog clips long names at MAX_NAME_LENGTH. Never offer a possibly truncated key.
+_HINT_NAME = re.compile(rf"[a-z0-9][a-z0-9_-]{{4,{MAX_NAME_LENGTH - 2}}}")
+
+
+def _one_name_edit(a: str, b: str) -> bool:
+    """Exactly one insert, deletion, replacement or adjacent swap. Scan each name once."""
+    if len(a) > len(b):
+        a, b = b, a
+    if len(b) - len(a) > 1:
+        return False
+    for i, letter in enumerate(a):
+        if letter == b[i]:
+            continue
+        if len(a) != len(b):
+            return a[i:] == b[i + 1:]
+        return a[i + 1:] == b[i + 1:] or (
+            a[i:i + 2] == b[i:i + 2][::-1] and a[i + 2:] == b[i + 2:]
+        )
+    return len(a) != len(b)
+
+
+def _skill_miss(name: str) -> str:
+    catalog = sort_skills(find_all_skills())
+    available = [s["name"] for s in catalog[:20]]
+    hint = "Use skills_list to see all available skills"
+    error = f"Skill '{name}' not found."
+    if len(catalog) > 20 and _HINT_NAME.fullmatch(name):
+        match = None
+        for row in catalog:
+            key = row["name"]
+            if key == name:  # an exact catalog entry may have disappeared
+                break
+            if _HINT_NAME.fullmatch(key) and _one_name_edit(name, key):
+                if match is not None and key != match:
+                    break
+                match = key
+        else:
+            if match is not None:
+                return _fail(error, available_skills=available, hint=hint, suggestions=[match])
+    return _fail(error, available_skills=available, hint=hint)
+
+
 def locate_skill(name: str, local_category_name: Optional[str], roots):
     """Unique on-disk skill for *name* over ``(tier, dir)`` *roots*: cross-tier precedence
     (project > local > create_dir > external, shadowed copies logged), same-tier collision refusal,
@@ -979,9 +1022,7 @@ def locate_skill(name: str, local_category_name: Optional[str], roots):
                 hint="Inspect the skill in the repo checkout, or untrust the repo with "
                 "`hermes skills untrust`."), None, None
     if not skill_md or not skill_md.exists():
-        available = [s["name"] for s in sort_skills(find_all_skills())[:20]]
-        return _fail(f"Skill '{name}' not found.", available_skills=available,
-                     hint="Use skills_list to see all available skills"), None, None
+        return _skill_miss(name), None, None
     return None, skill_dir, skill_md
 
 
