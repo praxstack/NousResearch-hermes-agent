@@ -88,6 +88,19 @@ def test_feed_preserves_chunk_boundaries_across_split_lines():
     assert tracker.should_append_done() is True
 
 
+def test_fragmented_terminal_event_followed_by_malformed_data():
+    tracker = SseDoneTracker()
+    tracker.feed(b'data: {"choices":[{"finish_rea')
+    tracker.feed(b'son":"stop"}]}\r')
+    tracker.feed(b'\n\r\ndata: {"cho')
+    assert tracker.saw_terminal_finish is True
+    assert tracker.saw_malformed_event is False
+
+    tracker.feed(b'ices": [broken]}\n\n')
+    assert tracker.saw_malformed_event is True
+    assert tracker.should_append_done() is False
+
+
 def test_content_type_is_sse():
     assert content_type_is_sse({"Content-Type": "text/event-stream"}) is True
     assert content_type_is_sse({"content-type": "text/event-stream; charset=utf-8"}) is True
