@@ -1598,12 +1598,23 @@ def search_sessions(
         ws_clause, ws_params = _workspace_key_clause(workspace_key)
         where_clauses.append(ws_clause)
         params.extend(ws_params)
+    # Rank narrow keys first: otherwise SQLite can copy a full prompt into the
+    # sort for every candidate, even for LIMIT 1. Rejoin in the same snapshot.
     return [_session_row_dict(row) for row in holder._read_all(
-        "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, "
-        f"{_sql_session_last_active('s')} AS last_active "
-        "FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
-        f"{_where_sql(where_clauses, ' ')} "
-        "ORDER BY last_active DESC, s.started_at DESC, s.id DESC LIMIT ? OFFSET ?",
+        f"""
+        WITH page AS (
+            SELECT s.rowid AS session_rowid, {_sql_session_last_active('s')} AS last_active
+            FROM sessions s{_where_sql(where_clauses, ' ')}
+            ORDER BY last_active DESC, s.started_at DESC, s.id DESC
+            LIMIT ? OFFSET ?
+        )
+        SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved,
+               page.last_active AS last_active
+        FROM page
+        JOIN sessions s ON s.rowid = page.session_rowid
+        LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash
+        ORDER BY page.last_active DESC, s.started_at DESC, s.id DESC
+        """,
         [*params, limit, offset],
     )]
 
