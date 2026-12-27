@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, List, Optional
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from gateway.status import get_process_start_time
 from hermes_cli._subprocess_compat import agent_job_prefix
+from hermes_platform.host.facts import os_family
 import pm
 from pm.user_facing import copies as terminal_tool_dirs
 from terminal_backends.environment import env_uses_host_filesystem
@@ -588,6 +589,29 @@ def _find_literal_path_expressions(roots: list[str]) -> list[str]:
     return [re.sub(r"([*?\[\]])", r"\\\1", root) for root in roots]
 
 
+# Local bash (including macOS 3.2): keep path data on stdin and argv bounded.
+# BSD stat skips failed operands, so discard a failed batch's partial stdout
+# and recover one row per input before continuing. The same shell deadline
+# covers both paths, including a stat blocked on a mount.
+_MACOS_BATCH_STAT = r"""(
+while :; do
+    batch=()
+    while (( ${#batch[@]} < 64 )) && IFS= read -r -d '' item; do
+        batch+=("$item")
+    done
+    (( ${#batch[@]} )) || break
+    if times=$(stat -f%m -- "${batch[@]}" 2>/dev/null); then
+        printf '%s\n' "$times"
+    else
+        for item in "${batch[@]}"; do
+            mtime=$(stat -c%Y -- "$item" 2>/dev/null || stat -f%m -- "$item" 2>/dev/null || true)
+            printf '%s\n' "${mtime:-0}"
+        done
+    fi
+done
+)"""
+
+
 class Searcher:
     """File-name and content search via rg with find/grep fallbacks, backed by a ``Shell``."""
 
@@ -1122,14 +1146,20 @@ class Searcher:
         if len(paths) < 2:
             return paths
 
-        script = (
-            'while IFS= read -r item || [ -n "$item" ]; do '
-            'mtime="$(stat -c%Y "$item" 2>/dev/null '
-            '|| stat -f%m "$item" 2>/dev/null || true)"; '
-            "printf '%s\\n' \"${mtime:-0}\"; "
-            "done"
-        )
-        result = self.shell.run(script, cwd=self.shell.lookup_cwd(), timeout=60, stdin_data="\n".join(paths))
+        if (os_family() == "darwin" and self.shell.native_read_enabled()
+                and getattr(self.shell.env, "is_local", False)):
+            script = _MACOS_BATCH_STAT
+            stdin_data = "\0".join(paths) + "\0"
+        else:
+            script = (
+                'while IFS= read -r item || [ -n "$item" ]; do '
+                'mtime="$(stat -c%Y "$item" 2>/dev/null '
+                '|| stat -f%m "$item" 2>/dev/null || true)"; '
+                "printf '%s\\n' \"${mtime:-0}\"; "
+                "done"
+            )
+            stdin_data = "\n".join(paths)
+        result = self.shell.run(script, cwd=self.shell.lookup_cwd(), timeout=60, stdin_data=stdin_data)
 
         mtimes = []
         for line in result.stdout.splitlines()[:len(paths)]:
