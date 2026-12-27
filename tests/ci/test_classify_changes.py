@@ -868,6 +868,24 @@ def test_catalog_lane_runs_every_test_that_reads_the_shipped_catalog():
     assert "scripts/ci/catalog_test_files.py" in text and "scripts/run_tests.sh" in text
 
 
+def test_catalog_sources_include_aliases_and_contributor_paths_but_not_near_misses(tmp_path):
+    from scripts.ci.catalog_test_files import catalog_test_files
+
+    root = tmp_path / "tests"
+    root.mkdir()
+    markers = [
+        "plugin-catalog", "plugin_catalog", "load_catalog", "get_catalog_dir",
+        "extract-plugins", "fetch-plugin-stars", "shared_metrics_catalog",
+        "contributors/emails", "contributors', 'emails", 'contributors", "emails',
+    ]
+    for index, marker in enumerate(markers):
+        (root / f"test_{index}.py").write_text(f"# mentions {marker} here", encoding="utf-8-sig")
+    (root / "test_unrelated.py").write_text(
+        "# plugin.catalog get_catalog contributors-emails contributors\nemails", encoding="utf-8"
+    )
+    assert catalog_test_files(tmp_path) == [f"tests/test_{i}.py" for i in range(len(markers))]
+
+
 def test_a_rename_counts_under_its_old_path_too(monkeypatch, capsys):
     """Moving a file out of a slow lane's tree must still start that lane."""
     monkeypatch.setattr(_mod, "pull_request_labels", list)

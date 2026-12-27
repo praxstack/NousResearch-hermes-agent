@@ -14,10 +14,16 @@ import re
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-PATTERN = re.compile(
-    r"plugin[-_]catalog|load_catalog|get_catalog_dir|contributors[/\"' ,]+emails"
-    r"|extract-plugins|fetch-plugin-stars|shared_metrics_catalog"
+CATALOG_MARKERS = (
+    "plugin-catalog",
+    "plugin_catalog",
+    "load_catalog",
+    "get_catalog_dir",
+    "extract-plugins",
+    "fetch-plugin-stars",
+    "shared_metrics_catalog",
 )
+CONTRIBUTOR_EMAILS = re.compile(r"contributors[/\"' ,]+emails")
 
 
 def catalog_test_files(repo: Path = REPO) -> list[str]:
@@ -26,7 +32,11 @@ def catalog_test_files(repo: Path = REPO) -> list[str]:
         rel = path.relative_to(repo).as_posix()
         if rel.startswith("tests/e2e/"):
             continue
-        if PATTERN.search(path.read_text(encoding="utf-8-sig", errors="replace")):
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        # Most files mention none of these. Reserve regex scans for email maps.
+        if any(marker in text for marker in CATALOG_MARKERS) or (
+            "contributors" in text and CONTRIBUTOR_EMAILS.search(text)
+        ):
             out.append(rel)
     return out
 
