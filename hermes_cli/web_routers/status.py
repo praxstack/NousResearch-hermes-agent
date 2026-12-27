@@ -124,7 +124,9 @@ def _count_status_active_sessions() -> int:
             return fresh
         store = _open_session_db_for_profile(None, read_only=True)
         try:
-            sessions = store.sessions.list_sessions(SessionQuery(), SessionWindow(limit=50), compact_rows=True)
+            sessions = store.sessions.list_sessions(
+                SessionQuery(), SessionWindow(limit=50), compact_rows=True, include_preview=False,
+            )
         finally:
             store.close()
         now = time.time()
