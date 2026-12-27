@@ -9,6 +9,7 @@ hermes_cli/profiles.py::_count_skills) plus the disabled-set, with a short
 TTL bounding in-place SKILL.md edit staleness.
 """
 
+import json
 import time
 
 import pytest
@@ -125,3 +126,41 @@ def test_one_listing_gives_equivalent_kanban_gates_one_answer(tmp_path, monkeypa
     state["flip"] = True
     assert listed() == shown[not before]  # flips back mid-revalidation
     assert listed() == shown[before]
+
+
+def test_miss_suggests_only_one_visible_name_from_the_current_catalog(tmp_path, monkeypatch):
+    shown = [f"example-{i:02}" for i in range(20)]
+    for name in shown:
+        _write_skill(tmp_path, "middle", name)
+    _write_skill(tmp_path, "z", "record-data")
+    uses = []
+    monkeypatch.setattr("tools.skill_usage.bump_use", lambda name, **kw: uses.append(name))
+
+    def miss():
+        result = st.registry.dispatch("skill_view", {"name": "record-dtaa"}, task_id="typo")
+        body = json.loads(result) if isinstance(result, str) else result
+        assert body["success"] is False and "not found" in body["error"]
+        assert "content" not in body and not uses
+        return body
+
+    first = miss()
+    assert first["available_skills"] == shown
+    assert first["suggestions"] == ["record-data"]
+    monkeypatch.setattr(st, "_get_disabled_skill_names", lambda: {"record-data"})
+    assert "suggestions" not in miss()
+    _write_skill(tmp_path, "a", "record-dta")
+    assert miss()["suggestions"] == ["record-dta"]
+    monkeypatch.setattr(st, "_get_disabled_skill_names", set)
+    assert "suggestions" not in miss()  # candidates on opposite sides of the cutoff
+
+
+def test_miss_avoids_partial_paths_and_clipped_or_short_names(tmp_path):
+    _write_skill(tmp_path, "guides", "record-data")
+    assert "suggestions" not in json.loads(st.skill_view("record-dat"))  # catalog fits
+    for i in range(20):
+        _write_skill(tmp_path, "guides", f"example-{i:02}")
+    _write_skill(tmp_path, "guides", "short")
+    _write_skill(tmp_path, "guides", "x" * 67)
+    for query in ("record/data", "record:data", "shor", "x" * 63, "record-datZ", "record-xxxa"):
+        result = json.loads(st.skill_view(query))
+        assert result["success"] is False and "suggestions" not in result
