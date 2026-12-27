@@ -27,16 +27,21 @@ class SseDoneTracker:
     interrupted: bool = False
     _buf: bytearray = field(default_factory=bytearray, repr=False)
     _data_lines: list = field(default_factory=list, repr=False)
+    _scanned: int = field(default=0, init=False, repr=False, compare=False)
 
     def feed(self, chunk: bytes) -> None:
         """Observe a forwarded chunk (bytes are not modified)."""
         if not chunk:
             return
         self._buf.extend(chunk)
-        while (nl := self._buf.find(b"\n")) >= 0:
+        # Skip only the prefix known to have no newline. If dispatch raises,
+        # the remaining buffer may still contain complete lines.
+        while (nl := self._buf.find(b"\n", self._scanned)) >= 0:
+            self._scanned = 0
             line = bytes(self._buf[:nl])
             del self._buf[: nl + 1]
             self._consume_line(line)
+        self._scanned = len(self._buf)
 
     def mark_interrupted(self) -> None:
         """Upstream stream ended via error/cancel — do not synthesize DONE."""
@@ -53,6 +58,7 @@ class SseDoneTracker:
         # event that never saw its blank-line boundary.
         if self._buf:
             self._consume_line(bytes(self._buf))
+            self._scanned = 0
             self._buf.clear()
         self._dispatch_event()
         if self._blocked():
