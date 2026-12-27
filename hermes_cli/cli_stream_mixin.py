@@ -514,6 +514,29 @@ class CLIStreamMixin:
         for ln in block.split("\n"):
             self._emit_stream_line(ln)
 
+    @property
+    def _stream_buf(self) -> str:
+        """Unread text, including complete rows during an interrupted or reentrant paint."""
+        text, start = self._stream_pending
+        return text[start:] if start else text
+
+    @_stream_buf.setter
+    def _stream_buf(self, text: str) -> None:
+        self._stream_pending = (text, 0)
+
+    def _pop_stream_line(self) -> str | None:
+        # A replay can deliver an entire reply in one delta. Advance the cursor before
+        # painting, without copying the whole unread suffix for every completed row.
+        text, start = self._stream_pending
+        end = text.find("\n", start)
+        if end == -1:
+            if start:
+                self._stream_buf = text[start:]  # Don't retain the replay for a partial line.
+            return None
+        line = text[start:end]
+        self._stream_pending = (text, end + 1)
+        return line
+
     def _emit_stream_text(self, text: str) -> None:
         """Emit filtered text to the streaming display."""
         from agent.markdown_tables import is_table_divider, looks_like_table_row
@@ -564,8 +587,7 @@ class CLIStreamMixin:
             self._turn_stream = StringIO()
         self._turn_stream.write(text)
         self._stream_buf += text
-        while "\n" in self._stream_buf:
-            line, self._stream_buf = self._stream_buf.split("\n", 1)
+        while (line := self._pop_stream_line()) is not None:
             # The preview mirrored this line; drop it before anything prints (printing above the
             # prompt repaints the spinner, so no separate invalidate).
             blanked = self._drop_stream_preview()
@@ -593,16 +615,14 @@ class CLIStreamMixin:
         # terminal to soft-wrap. For TTFT perception, mirror the unfinished line's tail into the
         # status-bar spinner. Repaints are bounded: a segment's first preview and a table's start
         # (above) skip the 0.25 s throttle; every other preview update keeps it.
-        if not (
-            self._stream_buf.strip()
-            and not self._in_stream_table
-            and not self._stream_buf.lstrip().startswith("|")):
+        tail = self._stream_buf
+        if not (tail.strip() and not self._in_stream_table and not tail.lstrip().startswith("|")):
             return
-        preview = self._stream_buf[-int(_STREAM_PARTIAL_PREVIEW_LEN):]
+        preview = tail[-int(_STREAM_PARTIAL_PREVIEW_LEN):]
         # The window split a word only when neither side of its left edge is whitespace (any
         # str.isspace() character: tab, U+3000 too); then drop up to the first such boundary.
         cut = next((i for i, ch in enumerate(preview) if ch.isspace()), -1)
-        split_word = len(self._stream_buf) > len(preview) and not self._stream_buf[-len(preview) - 1].isspace()
+        split_word = len(tail) > len(preview) and not tail[-len(preview) - 1].isspace()
         if split_word and 0 < cut < len(preview) - 1:
             preview = preview[cut + 1:]  # drop the word the window cut in half
         first = not getattr(self, "_stream_preview_painted", False)

@@ -40,6 +40,75 @@ def cli_stub(monkeypatch):
 
 
 class TestLogicalLineStreaming:
+    def test_replay_does_not_materialize_every_unread_suffix(self, cli_stub):
+        """Count characters returned by buffer operations, not elapsed time."""
+        cli, emitted = cli_stub
+
+        class Metered(str):
+            chars = 0
+
+            def __new__(cls, text):
+                cls.chars += len(text)
+                return super().__new__(cls, text)
+
+            def __add__(self, other):
+                return Metered(super().__add__(other))
+
+            def __getitem__(self, key):
+                return Metered(super().__getitem__(key))
+
+            def split(self, *args, **kwargs):
+                return [Metered(part) for part in super().split(*args, **kwargs)]
+
+        rows = [f"row {i}" for i in range(256)]
+        text = "\n".join([*rows, "last 🟢"])
+        cli._stream_delta(text[:2])
+        cli._stream_buf = Metered(cli._stream_buf)
+        cli._stream_delta(text[2:])
+        assert cli._stream_buf == "last 🟢"
+        assert [_strip_ansi(s).lstrip() for s in emitted[1:]] == rows
+        assert cli._streamed_text_this_turn == text
+        assert Metered.chars <= 4 * len(text)
+
+    def test_interrupted_paint_leaves_only_unread_rows_and_tail(self, cli_stub):
+        cli, _ = cli_stub
+        seen = []
+
+        def paint(line, *, source_row):
+            seen.append((line, source_row, cli._stream_buf, cli._spinner_text))
+            if line == "stop":
+                raise KeyboardInterrupt
+
+        cli._emit_stream_line = paint
+        cli._emit_stream_text("sta")
+        with pytest.raises(KeyboardInterrupt):
+            cli._emit_stream_text("rt\r\n\nstop\nafter\n尾")
+        assert seen == [
+            ("start\r", "start\r", "\nstop\nafter\n尾", ""),
+            ("", "", "stop\nafter\n尾", ""),
+            ("stop", "stop", "after\n尾", ""),
+        ]
+        assert cli._stream_buf == "after\n尾"
+        cli._emit_stream_text("!")
+        assert seen[3:] == [("after", "after", "尾!", "")]
+        assert (cli._stream_buf, cli._spinner_text) == ("尾!", "… 尾!")
+        assert cli._streamed_text_this_turn == "start\r\n\nstop\nafter\n尾!"
+
+    def test_reentrant_paint_consumes_unread_rows_only_once(self, cli_stub):
+        cli, _ = cli_stub
+        seen = []
+
+        def paint(line, *, source_row):
+            seen.append(line)
+            if line == "first":
+                cli._emit_stream_text("!\nnew tail")
+
+        cli._emit_stream_line = paint
+        cli._emit_stream_text("first\nsecond\npartial")
+        assert seen == ["first", "second", "partial!"]
+        assert (cli._stream_buf, cli._spinner_text) == ("new tail", "… new tail")
+        assert cli._streamed_text_this_turn == "first\nsecond\npartial!\nnew tail"
+
     def test_long_paragraph_not_hard_wrapped_before_newline(self, cli_stub):
         cli, emitted = cli_stub
         text = (
