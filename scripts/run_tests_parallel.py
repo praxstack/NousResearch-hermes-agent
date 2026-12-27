@@ -909,8 +909,22 @@ def _print_progress(
     print(msg, flush=True)
 
 
+def _failure_output_once(output: str, rel: str, first_files: dict[int, str]) -> str:
+    """Point to the first file with this pooled process's transcript.
+
+    The failures list retains every output throughout both reporting passes,
+    so an id cannot be recycled. Independent processes with matching text
+    still get separate reports. Never replace the original used for diagnosis.
+    """
+    first = first_files.setdefault(id(output), rel)
+    if first == rel:
+        return output
+    reference = f"(same output as {first})"
+    return reference if len(reference) < len(output) else output
+
+
 def _print_inline_failure(
-    file: Path, output: str, repo_root: Path, pytest_passthrough: list[str]
+    file: Path, output: str, repo_root: Path, pytest_passthrough: list[str], first_files: dict[int, str],
 ) -> None:
     """Print a compact failure summary immediately when a file fails.
 
@@ -927,7 +941,7 @@ def _print_inline_failure(
 
     # Grab just the failure lines (last ~30 lines of pytest output —
     # typically the FAILED summary + short test info).
-    lines = output.rstrip().splitlines()
+    lines = _failure_output_once(output, rel, first_files).rstrip().splitlines()
     tail = "\n".join(lines[-30:])
 
     print(flush=True)
@@ -1335,24 +1349,25 @@ _FAILURE_BUCKETS: dict[str, tuple[str, Callable[[str, dict[str, int]], str]]] = 
 def _print_failure_report(
     failures: list[tuple[Path, str, dict[str, int]]], repo_root: Path,
 ) -> None:
-    """Every failing file's output, then the failures grouped by cause."""
+    """Every failing file, with shared transcripts printed once, then failures by cause."""
     print()
     print("=== Failure output ===")
-    for file, output, _summary in failures:
+    first_files: dict[int, str] = {}
+    by_cause: dict[str, list[tuple[str, str, dict[str, int]]]] = {}
+    for file, output, summary in failures:
+        rel = _format_file(file, repo_root)
         print()
-        print(f"--- {_format_file(file, repo_root)} ---")
-        print(output.rstrip())
+        print(f"--- {rel} ---")
+        print(_failure_output_once(output, rel, first_files).rstrip())
+        by_cause.setdefault(_failure_cause(summary), []).append((rel, output, summary))
     print()
-    by_cause: dict[str, list[tuple[Path, str, dict[str, int]]]] = {}
-    for failure in failures:
-        by_cause.setdefault(_failure_cause(failure[2]), []).append(failure)
     for cause, (header, detail) in _FAILURE_BUCKETS.items():
         group = by_cause.get(cause, [])
         if not group:
             continue
         print(f"=== {_plural(len(group), 'file')} {header} ===")
-        for file, output, summary in group:
-            print(f"  {_format_file(file, repo_root)}  {detail(output, summary)}".rstrip())
+        for rel, output, summary in group:
+            print(f"  {rel}  {detail(output, summary)}".rstrip())
 
 
 def _summary_notes(
@@ -1748,12 +1763,10 @@ def main() -> int:
     # Capture and print on completion (out-of-order is fine — keeps the
     # terminal clean rather than interleaving N parallel pytest outputs).
     failures: list[tuple[Path, str, dict[str, int]]] = []
+    inline_first_files: dict[int, str] = {}
     file_times: list[tuple[Path, float]] = []  # (file, subprocess_wall) for distribution
     started = time.monotonic()
-    files_done = 0
     tests_done = 0
-    pass_count = 0
-    fail_count = 0
     tests_passed = 0
     tests_failed = 0
     tests_skipped = 0
@@ -1778,10 +1791,9 @@ def main() -> int:
         subproc_wall: float,
         dur: float | None = None,
     ) -> None:
-        nonlocal files_done, tests_done, pass_count, fail_count, tests_passed, tests_failed, tests_skipped
+        nonlocal tests_done, tests_passed, tests_failed, tests_skipped
         nonlocal tests_collected, files_crashed, tests_errored
         with lock:
-            files_done += 1
             tests_done += test_counts.get(fpath, 0)
             tests_passed += summary.get("passed", 0)
             tests_failed += summary.get("failed", 0)
@@ -1795,10 +1807,7 @@ def main() -> int:
                 for k in ("passed", "failed", "skipped", "errors", "xfailed", "xpassed")
             )
             file_times.append((fpath, subproc_wall))
-            if rc == 0:
-                pass_count += 1
-            else:
-                fail_count += 1
+            if rc != 0:
                 failures.append((fpath, output, summary))
             _print_progress(
                 tests_done, approx_total_tests, fpath, rc,
@@ -1809,7 +1818,7 @@ def main() -> int:
                 subproc_wall=subproc_wall,
             )
             if rc != 0:
-                _print_inline_failure(fpath, output, repo_root, pytest_passthrough)
+                _print_inline_failure(fpath, output, repo_root, pytest_passthrough, inline_first_files)
 
     def _on_done(file: Path, started_at: float, fut: Future[tuple[Path, int, str, dict[str, int], float]]) -> None:
         try:
