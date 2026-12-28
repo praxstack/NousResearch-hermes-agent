@@ -861,7 +861,7 @@ def _stall_retry_routes(escalate_deterministic: bool) -> list:
 
 def _retry_compression_on_fallback_chain(
     *, worker: Callable[[CompressionCommitFence], tuple[list, str]], messages: list,
-    system_prompt_fallback: Any, idle_timeout_seconds: float, total_ceiling_seconds: float,
+    idle_timeout_seconds: float, total_ceiling_seconds: float,
     precommit_deadline_monotonic: float,
     on_commit_overrun: Optional[Callable[[float, float], None]] = None,
     on_timeout_cause: Optional[Callable[[bool, bool], None]] = None, telemetry_agent: Any = None,
@@ -893,7 +893,7 @@ def _retry_compression_on_fallback_chain(
         return None
     for route in _stall_retry_routes(escalate_deterministic):
         recovered = _run_pinned_compression_retry(
-            route, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
+            route, worker=worker, messages=messages,
             idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,
             precommit_deadline_monotonic=precommit_deadline_monotonic,
             on_commit_overrun=on_commit_overrun, on_timeout_cause=on_timeout_cause, telemetry_agent=telemetry_agent,
@@ -906,7 +906,7 @@ def _retry_compression_on_fallback_chain(
 
 def _run_pinned_compression_retry(
     route: dict, *, worker: Callable[[CompressionCommitFence], tuple[list, str]], messages: list,
-    system_prompt_fallback: Any, idle_timeout_seconds: float, total_ceiling_seconds: float,
+    idle_timeout_seconds: float, total_ceiling_seconds: float,
     precommit_deadline_monotonic: float,
     on_commit_overrun: Optional[Callable[[float, float], None]], on_timeout_cause: Optional[Callable[[bool, bool], None]],
     telemetry_agent: Any, new_fence: Optional[Callable[[], CompressionCommitFence]],
@@ -967,8 +967,9 @@ def _run_pinned_compression_retry(
     try:
         from agent.context_compressor import pin_summary_route
         with pin_summary_route(route):
+            # An unchanged retry is discarded below; only the outer host resolves the prior prompt.
             result_msgs, result_prompt = run_compress_context_with_progress_timeout(
-                worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
+                worker=worker, messages=messages, system_prompt_fallback="",
                 idle_timeout_seconds=idle, total_ceiling_seconds=ceiling, on_commit_overrun=on_commit_overrun,
                 on_timeout_cause=on_timeout_cause, fence=retry_fence, telemetry_agent=telemetry_agent,
                 stall_fallback=False, precommit_deadline_monotonic=deadline,
@@ -1224,16 +1225,15 @@ def run_compress_context_with_progress_timeout(
     def _recover_from_stall() -> tuple[list[dict[str, Any]], str]:
         """One stall-fallback ladder for every host-side stall exit (idle timeout, settled-at-deadline
         no-op, post-cancel unchanged commit): retry chain, then on_timeout, then the degraded prompt."""
-        # Sample before the retry chain so the reported wait is the stall itself, not stall + retry.
-        # #76354 S3 analogue: silence is charged from the LAST PROGRESS event, not from the start of
-        # this wait slice, or progress early in a previous slice would let silence approach 2x idle.
+        # Measure the stall before retries. Count silence from last progress, not the start of
+        # the wait slice, or silence could approach twice the idle limit (#76354 S3).
         waited = time.monotonic() - wait_started
         since_progress = fence.seconds_since_progress()
         # Lease is free, so run the fallback BEFORE on_timeout: that callback records
         # the summary-failure cooldown, which would no-op the retry's summary call.
         if stall_fallback:
             recovered = _retry_compression_on_fallback_chain(
-                worker=fallback_worker or worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
+                worker=fallback_worker or worker, messages=messages,
                 idle_timeout_seconds=unclamped_idle, total_ceiling_seconds=unclamped_ceiling,
                 # Prompt reading moves the fence deadline after the primary armed it.
                 precommit_deadline_monotonic=fence.deadline_monotonic or precommit_deadline_monotonic,
@@ -1259,11 +1259,11 @@ def run_compress_context_with_progress_timeout(
         )
         if settled:
             handled_exit = True
-            # The deadline is visible to the worker as well as the host. A cooperative summary call can
-            # observe it, unwind, and return the unchanged snapshot just BEFORE future.result() times out.
-            # Treat that settled no-op exactly like the host-side stall path; otherwise whether the
-            # deterministic fallback runs depends on a thread-scheduling race at the deadline.
-            if stall_fallback and fence.deadline_exceeded and _is_unchanged_snapshot(result):
+            # A cooperative deadline exit can beat the host timer. Handle both paths alike:
+            # disabling retries must not leak the worker's empty abort sentinel.
+            if fence.deadline_exceeded and _is_unchanged_snapshot(result):
+                if not stall_fallback:
+                    return (messages, _resolve_fallback_prompt()) if result[1] == "" else result
                 if on_timeout_cause is not None:
                     with _swallow('compress_context timeout-cause callback failed', exc_info=True):
                         on_timeout_cause(True, fence.progress_observed)
