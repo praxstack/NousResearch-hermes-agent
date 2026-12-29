@@ -1136,10 +1136,16 @@ def _plugin_status(name: str, enabled: set, disabled: set, key: str = "", *, sou
     backends/platforms and model providers from any source (*source* + *dir_path*) and category-selected providers
     (*active*, see :func:`_category_active_names`)."""
     from hermes_cli.plugin_identity import keyed_identity, plugin_listed
-    # The loader's rule (``gate_manifest``): a nested copy's name that is another plugin's exact key (*keys*,
-    # every discovered key; a listing passes its own) is not its name.
     if keys is None:
-        keys = {entry[5] for entry in _discover_all_plugins()} if key and key != name else frozenset()
+        keys = frozenset()
+        if key and key != name:
+            # A competing exact key can only remove the manifest name from
+            # keyed_identity. If no activation refers to it, discovery can't
+            # change this status. Listings already supply their own keys.
+            if (not isinstance(name, str) or not isinstance(active, (set, frozenset))
+                    or name in active or plugin_listed(frozenset({name}), disabled)
+                    or plugin_listed(frozenset({name}), enabled)):
+                keys = {entry[5] for entry in _discover_all_plugins()}
     names = keyed_identity(key or name, name, keys)
     if plugin_listed(names, disabled):
         return "disabled"
